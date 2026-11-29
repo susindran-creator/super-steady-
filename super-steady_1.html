@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Super Steady</title>
+<style>
+:root{color-scheme:dark;--bg:#0b0d10;--card:#151a20;--tx:#e8edf2;--mu:#8a96a3;--ac:#4cc9a0;--wa:#f0b429;--rd:#ef5350;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--tx);font:13px system-ui,sans-serif}
+body{display:flex;flex-direction:column}
+#stage{position:relative;flex:1;min-height:0;background:#000;display:flex;align-items:center;justify-content:center}
+canvas{max-width:100%;max-height:100%}
+#badge{position:absolute;top:8px;left:8px;background:#000a;padding:4px 8px;border-radius:6px;font-size:12px}
+#msg{position:absolute;inset:auto 12px 12px 12px;text-align:center;color:var(--mu)}
+#bar{display:flex;gap:6px;padding:8px;flex-wrap:wrap;align-items:center}
+button{background:var(--card);color:var(--tx);border:1px solid #2a323b;border-radius:8px;padding:9px 12px;font:inherit}
+button.on{background:var(--ac);color:#04130d;border-color:var(--ac)}
+button.rec{background:var(--rd);border-color:var(--rd)}
+#dash{padding:0 8px 8px;overflow:auto;max-height:38%}
+.g{display:grid;grid-template-columns:repeat(2,1fr);gap:6px}
+.c{background:var(--card);border-radius:8px;padding:7px 9px}
+.c b{display:block;color:var(--mu);font-weight:500;font-size:11px;margin-bottom:2px}
+.m{font-family:ui-monospace,monospace}
+.bar{height:6px;background:#222a33;border-radius:3px;overflow:hidden;margin-top:4px}
+.bar i{display:block;height:100%;width:0;background:var(--ac)}
+label{display:flex;align-items:center;gap:6px;color:var(--mu)}
+input[type=range]{width:110px}
+#res{padding:0 8px 8px}#res video{width:100%;max-height:30vh;border-radius:8px}
+a{color:var(--ac)}
+</style></head><body>
+<div id="stage"><canvas id="c" width="16" height="9"></canvas><div id="badge">Idle</div><div id="msg">Tap Start camera. Sensors and camera need HTTPS and your permission.</div></div>
+<div id="bar">
+<button id="go">Start camera</button>
+<button id="st" class="on">Steady: ON</button>
+<button id="rc" disabled>Record</button>
+<label>Strength <input id="sl" type="range" min="0" max="100" value="60"></label>
+<button id="au" class="on">Auto</button>
+</div>
+<div id="res" hidden><video id="pv" controls playsinline></video><div><a id="dl">Download recording</a> (digital stabilization, no audio)</div></div>
+<div id="dash"><div class="g">
+<div class="c"><b>Gyroscope °/s</b><span class="m" id="gy">—</span></div>
+<div class="c"><b>Accelerometer m/s²</b><span class="m" id="ac">—</span></div>
+<div class="c"><b>Orientation</b><span class="m" id="or">—</span></div>
+<div class="c"><b>Tilt (β / γ)</b><span class="m" id="ti">—</span></div>
+<div class="c"><b>Motion intensity</b><span class="m" id="mi">0%</span><div class="bar"><i id="mb"></i></div></div>
+<div class="c"><b>Stabilization</b><span class="m" id="ss">—</span></div>
+<div class="c"><b>Applied shift / roll / crop</b><span class="m" id="ap">—</span></div>
+<div class="c"><b>Learned gyro→pixel gain</b><span class="m" id="kg">—</span></div>
+<div class="c" style="grid-column:1/3"><b>Sensor availability</b><span class="m" id="av">—</span></div>
+</div>
+<p style="color:var(--mu);margin:8px 2px">Software (digital) stabilization only: gyroscope and accelerometer readings steer the motion search and the smoothing, then the frame is shifted, rotated and slightly cropped. This is not optical or hardware stabilization.</p></div>
+<script>
+const $=i=>document.getElementById(i),D=Math.PI/180;
+const vid=document.createElement('video');vid.playsInline=true;vid.muted=true;
+const cv=$('c'),ctx=cv.getContext('2d');
+const AW=160,AH=90,ac=document.createElement('canvas');ac.width=AW;ac.height=AH;
+const actx=ac.getContext('2d',{willReadFrequently:true});
+let on=false,steady=true,auto=true,prev=null,stream=null,startT=0;
+const S={rate:null,acc:null,accSrc:'',ori:null,nM:0,nO:0};
+let ang3=[0,0,0],lastT=0,slow=[0,0,0],lpG=[0,0,0],hpA=[0,0,0],inten=0,sudden=false,pan=false,status='Idle',curAng=null;
+let cum,Sm,sc=1.08,applied=[0,0,0,0],G={};
+const rst=()=>{cum={x:0,y:0,r:0};Sm={x:0,y:0,r:0};prev=null};rst();
+
+function onMotion(e){
+  const t=performance.now(),r=e.rotationRate;
+  if(r&&r.alpha!=null&&r.beta!=null&&r.gamma!=null){
+    if(lastT){const dt=Math.min((t-lastT)/1000,.1);ang3[0]+=r.beta*D*dt;ang3[1]+=r.gamma*D*dt;ang3[2]+=r.alpha*D*dt}
+    lastT=t;S.rate=[r.beta,r.gamma,r.alpha];S.nM++;
+  }
+  const a=e.acceleration,ag=e.accelerationIncludingGravity;
+  if(a&&a.x!=null){S.acc=[a.x,a.y,a.z];S.accSrc='linear';hpA=S.acc}
+  else if(ag&&ag.x!=null){
+    const v=[ag.x,ag.y,ag.z];lpG=lpG.map((l,i)=>l+(v[i]-l)*.1);
+    hpA=v.map((x,i)=>x-lpG[i]);S.acc=hpA;S.accSrc='high-pass'}
+}
+function onOri(e){if(e.beta!=null){S.ori=[e.alpha,e.beta,e.gamma];S.nO++}}
+const angle=()=>((screen.orientation&&screen.orientation.angle)??window.orientation??0)%360;
+const norm=v=>Math.hypot(v[0],v[1],v[2]);
+
+function match(a,b,x0,x1,y0,y1,cx,cy,R){
+  const n=2*R+1,cost=new Float32Array(n*n);let best=1e9,bi=0,sum=0,cnt=((x1-x0)>>1)*((y1-y0)>>1);
+  for(let j=0;j<n;j++)for(let i=0;i<n;i++){
+    const ox=cx+i-R,oy=cy+j-R;let s=0;
+    for(let y=y0;y<y1;y+=2){const ra=y*AW,rb=(y+oy)*AW+ox;for(let x=x0;x<x1;x+=2){const d=a[ra+x]-b[rb+x];s+=d<0?-d:d}}
+    cost[j*n+i]=s;sum+=s;if(s<best){best=s;bi=j*n+i}
+  }
+  const bx=bi%n,by=(bi/n)|0,mean=sum/(n*n);
+  const sub=(m,c,p)=>{const d=m-2*c+p;return d>1e-6?Math.max(-.5,Math.min(.5,(m-p)/(2*d))):0};
+  let fx=0,fy=0;
+  if(bx>0&&bx<n-1)fx=sub(cost[by*n+bx-1],cost[bi],cost[by*n+bx+1]);
+  if(by>0&&by<n-1)fy=sub(cost[(by-1)*n+bx],cost[bi],cost[(by+1)*n+bx]);
+  return{dx:cx+bx-R+fx,dy:cy+by-R+fy,ok:best<.85*mean&&mean/cnt>1.2}
+}
+
+function frame(){
+  if(!on)return;
+  const w=vid.videoWidth,h=vid.videoHeight;
+  if(!w){return nxt()}
+  if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h;rst()}
+  const ang=angle();if(ang!==curAng){curAng=ang;rst();ang3=[0,0,0]}
+  const k=G[ang]||(G[ang]={h:0,v:0,r:0,sh:0,sv:0,sr:0,gh:2,gv:2,gr:.01});
+  // sensor angles accumulated since the previous frame (rad about device x,y,z)
+  const [ax,ay,az]=ang3;ang3=[0,0,0];
+  const land=ang===90||ang===270;
+  const gh=(land?ax:ay),gv=(land?ay:ax);
+  const f=Math.max(w,h)/(2*Math.tan(33*D)); // assumed ~66° field of view; real gain is learned below
+  const rawH=gh*f*AW/w,rawV=gv*f*AH/h;      // gyro-implied image shift in analysis pixels
+  const cap=(v,m)=>Math.max(-m,Math.min(m,v));
+  const pH=k.h*rawH,pV=k.v*rawV,pR=k.r*az;
+  actx.drawImage(vid,0,0,AW,AH);
+  const d=actx.getImageData(0,0,AW,AH).data,g=new Uint8Array(AW*AH);
+  for(let i=0;i<AW*AH;i++)g[i]=(d[i*4]*77+d[i*4+1]*150+d[i*4+2]*29)>>8;
+  let vx=0,vy=0,vr=0,mode='gyro only';
+  let mx=pH,my=pV,mr=pR;
+  if(prev){
+    const cx=Math.round(cap(pH,18)),cy=Math.round(cap(pV,16));
+    const L=match(prev,g,24,80,22,66,cx,cy,4),R=match(prev,g,80,136,22,66,cx,cy,4);
+    if(L.ok&&R.ok){
+      vx=(L.dx+R.dx)/2;vy=(L.dy+R.dy)/2;vr=Math.atan((R.dy-L.dy)/56);mode='gyro + frames';
+      mx=.75*vx+.25*pH;my=.75*vy+.25*pV;mr=.7*vr+.3*pR;
+      // learn gyro→image gain (sign and scale) from real frame motion
+      k.sh=k.sh*.99+rawH*vx;k.gh=k.gh*.99+rawH*rawH;k.h=cap(k.sh/(k.gh+2),2);
+      k.sv=k.sv*.99+rawV*vy;k.gv=k.gv*.99+rawV*rawV;k.v=cap(k.sv/(k.gv+2),2);
+      k.sr=k.sr*.99+az*vr;k.gr=k.gr*.99+az*az;k.r=cap(k.sr/(k.gr+.01),2);
+    }else if(L.ok||R.ok){const M=L.ok?L:R;mx=.7*M.dx+.3*pH;my=.7*M.dy+.3*pV;mode='gyro + partial frames'}
+  }
+  prev=g;
+  const px=mx*w/AW,py=my*h/AH;
+  // motion intensity from real sensors + measured image motion
+  const gm=S.rate?norm(S.rate):0,am=S.acc?norm(S.acc):0;
+  const raw=Math.min(1,.5*Math.min(1,gm/45)+.25*Math.min(1,am/3)+.25*Math.min(1,Math.hypot(px,py)/(.015*w)));
+  inten+=(raw-inten)*(raw>inten?.3:.05);
+  if(S.rate)slow=slow.map((s,i)=>s*.97+S.rate[i]*.03);
+  pan=norm(slow)>18;sudden=gm>140||am>10;
+  const st=auto?Math.min(1,.25+inten*.9):$('sl').value/100;
+  if(!steady||!prev){ctx.drawImage(vid,0,0,w,h);status=steady?'Warming up':'Stabilization off (raw)'}
+  else{
+    cum.x+=px;cum.y+=py;cum.r+=mr;
+    let al=.30-.27*st;if(pan||sudden)al=Math.max(al,.45);
+    Sm.x+=al*(cum.x-Sm.x);Sm.y+=al*(cum.y-Sm.y);Sm.r+=al*(cum.r-Sm.r);
+    const mf=.02+.07*st,Mx=mf*w,My=mf*h,Mr=(1+3*st)*D;
+    let cx=cap(Sm.x-cum.x,Mx),cy=cap(Sm.y-cum.y,My),cr=cap(Sm.r-cum.r,Mr);
+    Sm.x=cum.x+cx;Sm.y=cum.y+cy;Sm.r=cum.r+cr;
+    const need=1+2*mf+Math.abs(cr)*.9;sc+=(need-sc)*.1;
+    ctx.save();ctx.translate(w/2+cx,h/2+cy);ctx.rotate(cr);ctx.scale(sc,sc);
+    ctx.drawImage(vid,-w/2,-h/2,w,h);ctx.restore();
+    applied=[cx,cy,cr/D,(1-1/sc)*100];
+    status=sudden?'Sudden movement – following fast':pan?'Pan detected – following':'Stabilizing ('+mode+'), strength '+Math.round(st*100)+'%';
+  }
+  nxt();
+}
+const nxt=()=>vid.requestVideoFrameCallback?vid.requestVideoFrameCallback(frame):requestAnimationFrame(frame);
+
+const f1=(v,n=1)=>v==null?'—':v.toFixed(n);
+setInterval(()=>{
+  const el=(Date.now()-startT)/1000,r=S.rate,a=S.acc,o=S.ori;
+  $('gy').textContent=r?`X ${f1(r[0])}  Y ${f1(r[1])}  Z ${f1(r[2])}`:'—';
+  $('ac').textContent=a?`X ${f1(a[0],2)}  Y ${f1(a[1],2)}  Z ${f1(a[2],2)}`:'—';
+  const ang=angle();$('or').textContent=(screen.orientation?screen.orientation.type:'angle '+ang)+' ('+ang+'°)';
+  $('ti').textContent=o?`${f1(o[1])}° / ${f1(o[2])}°`:'—';
+  $('mi').textContent=Math.round(inten*100)+'%';$('mb').style.width=inten*100+'%';
+  $('ss').textContent=status;
+  $('ap').textContent=`${f1(applied[0],0)}, ${f1(applied[1],0)} px / ${f1(applied[2],1)}° / ${f1(applied[3],1)}%`;
+  const k=G[curAng];$('kg').textContent=k?`h ${f1(k.h,2)} v ${f1(k.v,2)} roll ${f1(k.r,2)}`:'—';
+  const st=(n,label)=>label+': '+(n>0?'live':on?(el>2?'NOT available':'waiting'):'idle');
+  $('av').textContent=[st(S.nM&&S.rate?1:0,'gyro'),st(S.acc?1:0,'accel'+(S.accSrc?' ('+S.accSrc+')':'')),st(S.nO,'orientation'),'camera: '+(on?'live':'idle')].join(' · ');
+  $('badge').textContent=on?(steady?'Digital stabilization':'Raw'):'Idle';
+  if(on&&el>2&&!S.rate)status='No gyroscope data – frame analysis only';
+},100);
+
+$('go').onclick=async()=>{
+  if(on){on=false;stream&&stream.getTracks().forEach(t=>t.stop());$('go').textContent='Start camera';$('rc').disabled=true;return}
+  try{
+    for(const E of [window.DeviceMotionEvent,window.DeviceOrientationEvent])
+      if(E&&typeof E.requestPermission==='function')await E.requestPermission();
+  }catch(e){}
+  addEventListener('devicemotion',onMotion);addEventListener('deviceorientation',onOri);
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720},frameRate:{ideal:30}},audio:false});
+    vid.srcObject=stream;await vid.play();on=true;startT=Date.now();rst();
+    $('msg').hidden=true;$('go').textContent='Stop camera';$('rc').disabled=false;nxt();
+  }catch(e){$('msg').textContent='Camera error: '+e.message+'. If this preview blocks the camera, open the link directly in Chrome.'}
+};
+$('st').onclick=()=>{steady=!steady;$('st').textContent='Steady: '+(steady?'ON':'OFF');$('st').classList.toggle('on',steady);rst()};
+$('au').onclick=()=>{auto=!auto;$('au').classList.toggle('on',auto)};
+let mr=null,ch=[];
+$('rc').onclick=()=>{
+  if(mr&&mr.state==='recording'){mr.stop();return}
+  const mt=['video/webm;codecs=vp9','video/webm;codecs=vp8','video/webm','video/mp4'].find(t=>window.MediaRecorder&&MediaRecorder.isTypeSupported(t));
+  if(!window.MediaRecorder){alert('Recording is not supported in this browser');return}
+  ch=[];mr=new MediaRecorder(cv.captureStream(30),mt?{mimeType:mt,videoBitsPerSecond:6e6}:{});
+  mr.ondataavailable=e=>e.data.size&&ch.push(e.data);
+  mr.onstop=()=>{const u=URL.createObjectURL(new Blob(ch,{type:mr.mimeType}));$('pv').src=u;$('dl').href=u;$('dl').download='steady.'+(mr.mimeType.includes('mp4')?'mp4':'webm');$('res').hidden=false;$('rc').textContent='Record';$('rc').classList.remove('rec')};
+  mr.start(1000);$('rc').textContent='Stop recording';$('rc').classList.add('rec');
+};
+</script></body></html>
